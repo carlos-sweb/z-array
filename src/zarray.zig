@@ -133,7 +133,7 @@ pub fn ZArray(comptime T: type) type {
             return h;
         }
 
-        inline fn defaultElement() T {
+        pub inline fn defaultElement() T {
             const info = @typeInfo(T);
             if ((info == .@"struct" or info == .@"union") and @hasDecl(T, "UNDEFINED")) {
                 return T.UNDEFINED;
@@ -187,6 +187,15 @@ pub fn ZArray(comptime T: type) type {
             return arr;
         }
 
+        /// Zero-copy constructor taking ownership of a caller-allocated slice.
+        /// `owned` must have been allocated with `allocator`.
+        pub fn fromOwnedSlice(allocator: Allocator, owned: []T) Self {
+            return .{
+                .items = std.ArrayList(T).fromOwnedSlice(owned),
+                .allocator = allocator,
+            };
+        }
+
         /// ECMAScript Array.from(source, mapFn) - Build a ZArray(T) from a slice of a
         /// (possibly different) source type U, transforming each element with mapFn.
         /// The no-mapping case (U == T) is already covered by fromSlice().
@@ -220,7 +229,7 @@ pub fn ZArray(comptime T: type) type {
             }
         }
 
-        fn ensureHoleMaskCapacity(self: *Self, item_count: usize) !void {
+        pub fn ensureHoleMaskCapacity(self: *Self, item_count: usize) !void {
             const h = try self.ensureHoley();
             const words_needed = (item_count + 63) >> 6;
             if (words_needed > h.hole_mask.items.len) {
@@ -230,18 +239,171 @@ pub fn ZArray(comptime T: type) type {
             }
         }
 
-        fn markHoleBit(self: *Self, index: usize) !void {
+        pub fn markHoleBit(self: *Self, index: usize) !void {
             const h = try self.ensureHoley();
             try self.ensureHoleMaskCapacity(@max(self.items.items.len, index + 1));
             h.hole_mask.items[index >> 6] |= (@as(u64, 1) << @intCast(index & 63));
             h.is_holey = true;
         }
 
-        fn clearHoleBit(self: *Self, index: usize) void {
+        pub fn clearHoleBit(self: *Self, index: usize) void {
             if (self.holey) |h| {
                 const word_idx = index >> 6;
                 if (word_idx < h.hole_mask.items.len) {
                     h.hole_mask.items[word_idx] &= ~(@as(u64, 1) << @intCast(index & 63));
+                }
+            }
+        }
+
+        pub fn isHoleBitSet(self: *const Self, index: usize) bool {
+            const h = self.holey orelse return false;
+            const word_idx = index >> 6;
+            if (word_idx >= h.hole_mask.items.len) return false;
+            return (h.hole_mask.items[word_idx] & (@as(u64, 1) << @intCast(index & 63))) != 0;
+        }
+
+        /// Clear all hole_mask bits >= self.items.items.len and trim hole_mask
+        /// to `(self.items.items.len + 63) >> 6` words so no ghost holes reappear
+        /// if the dense backing later grows.
+        pub fn trimHoleMask(self: *Self) void {
+            const h = self.holey orelse return;
+            const dense_len = self.items.items.len;
+            const words_needed = (dense_len + 63) >> 6;
+            if (h.hole_mask.items.len > words_needed) {
+                h.hole_mask.shrinkRetainingCapacity(words_needed);
+            }
+            const rem_bits: u6 = @intCast(dense_len & 63);
+            if (rem_bits != 0 and words_needed > 0 and h.hole_mask.items.len >= words_needed) {
+                const keep_mask = (@as(u64, 1) << rem_bits) - 1;
+                h.hole_mask.items[words_needed - 1] &= keep_mask;
+            }
+        }
+
+        /// Non-allocating left shift of hole_mask bits after removing `del_count`
+        /// dense elements at `start` (where `self.items` has already been shrunk).
+        pub fn shiftHoleMaskLeft(self: *Self, old_dense_len: usize, start: usize, del_count: usize) void {
+            const h = self.holey orelse return;
+            if (h.hole_mask.items.len == 0) return;
+            const tail_start = start + del_count;
+            const tail_len = if (old_dense_len > tail_start) old_dense_len - tail_start else 0;
+            var i: usize = 0;
+            while (i < tail_len) : (i += 1) {
+                const src = tail_start + i;
+                const dst = start + i;
+                if (self.isHoleBitSet(src)) {
+                    h.hole_mask.items[dst >> 6] |= (@as(u64, 1) << @intCast(dst & 63));
+                } else {
+                    self.clearHoleBit(dst);
+                }
+            }
+            self.trimHoleMask();
+        }
+
+        /// Synchronize hole_mask bits after replacing `[start .. start + del_count)`
+        /// in dense storage with `ins_count` non-hole elements.
+        pub fn shiftHoleMaskRange(
+            self: *Self,
+            old_dense_len: usize,
+            start: usize,
+            del_count: usize,
+            ins_count: usize,
+        ) !void {
+            const h = self.holey orelse return;
+            if (h.hole_mask.items.len == 0) return;
+            const new_dense_len = old_dense_len - del_count + ins_count;
+            if (ins_count > del_count) {
+                try self.ensureHoleMaskCapacity(new_dense_len);
+            }
+            const tail_start = start + del_count;
+            const tail_len = if (old_dense_len > tail_start) old_dense_len - tail_start else 0;
+            if (ins_count > del_count) {
+                var i = tail_len;
+                while (i > 0) {
+                    i -= 1;
+                    const src = tail_start + i;
+                    const dst = start + ins_count + i;
+                    if (self.isHoleBitSet(src)) {
+                        h.hole_mask.items[dst >> 6] |= (@as(u64, 1) << @intCast(dst & 63));
+                    } else {
+                        self.clearHoleBit(dst);
+                    }
+                }
+            } else if (ins_count < del_count) {
+                var i: usize = 0;
+                while (i < tail_len) : (i += 1) {
+                    const src = tail_start + i;
+                    const dst = start + ins_count + i;
+                    if (self.isHoleBitSet(src)) {
+                        h.hole_mask.items[dst >> 6] |= (@as(u64, 1) << @intCast(dst & 63));
+                    } else {
+                        self.clearHoleBit(dst);
+                    }
+                }
+            }
+            var j: usize = 0;
+            while (j < ins_count) : (j += 1) {
+                self.clearHoleBit(start + j);
+            }
+            self.trimHoleMask();
+        }
+
+        /// Remove sparse keys in `[start .. start + del_count)` and reindex sparse
+        /// keys `>= start + del_count` by `ins_count - del_count`.
+        /// Validates bounds and reserves capacity before mutating `h.sparse`.
+        pub fn reindexSparseForSplice(
+            self: *Self,
+            start: usize,
+            del_count: usize,
+            ins_count: usize,
+        ) ZArrayError!void {
+            const h = self.holey orelse return;
+            const sp = if (h.sparse) |*s| s else return;
+            if (sp.count() == 0) return;
+
+            const del_end = start + del_count;
+            const MovedEntry = struct {
+                old_key: u32,
+                new_key: ?u32,
+                val: T,
+            };
+            var affected: std.ArrayListUnmanaged(MovedEntry) = .empty;
+            defer affected.deinit(self.allocator);
+
+            var reinsert_count: usize = 0;
+            var it = sp.iterator();
+            while (it.next()) |entry| {
+                const k: usize = entry.key_ptr.*;
+                if (k >= start) {
+                    if (k < del_end) {
+                        try affected.append(self.allocator, .{
+                            .old_key = entry.key_ptr.*,
+                            .new_key = null,
+                            .val = entry.value_ptr.*,
+                        });
+                    } else {
+                        const new_k = k - del_count + ins_count;
+                        if (new_k >= std.math.maxInt(u32)) {
+                            return ZArrayError.IndexOutOfBounds;
+                        }
+                        try affected.append(self.allocator, .{
+                            .old_key = entry.key_ptr.*,
+                            .new_key = @intCast(new_k),
+                            .val = entry.value_ptr.*,
+                        });
+                        reinsert_count += 1;
+                    }
+                }
+            }
+
+            if (affected.items.len == 0) return;
+            try sp.ensureUnusedCapacity(@intCast(reinsert_count));
+
+            for (affected.items) |e| {
+                _ = sp.remove(e.old_key);
+            }
+            for (affected.items) |e| {
+                if (e.new_key) |nk| {
+                    sp.putAssumeCapacity(nk, e.val);
                 }
             }
         }
@@ -298,9 +460,6 @@ pub fn ZArray(comptime T: type) type {
             if (!self.isLengthWritable()) return ZArrayError.LengthNotWritable;
             const cur_len = self.length();
             if (new_len < cur_len) {
-                if (new_len < self.items.items.len) {
-                    self.items.shrinkRetainingCapacity(new_len);
-                }
                 if (self.holey) |h| {
                     if (h.sparse) |*sp| {
                         var to_remove: std.ArrayListUnmanaged(u32) = .empty;
@@ -315,7 +474,13 @@ pub fn ZArray(comptime T: type) type {
                             _ = sp.remove(k);
                         }
                     }
+                    if (new_len < self.items.items.len) {
+                        self.items.shrinkRetainingCapacity(new_len);
+                    }
                     h.logical_length = new_len;
+                    self.trimHoleMask();
+                } else if (new_len < self.items.items.len) {
+                    self.items.shrinkRetainingCapacity(new_len);
                 }
             } else if (new_len > cur_len) {
                 const h = try self.ensureHoley();
@@ -390,6 +555,10 @@ pub fn ZArray(comptime T: type) type {
                 }
             }
 
+            if (index >= self.length() and !self.isLengthWritable()) {
+                return ZArrayError.LengthNotWritable;
+            }
+
             if (index < self.items.items.len) {
                 self.items.items[index] = value;
                 self.clearHoleBit(index);
@@ -421,14 +590,14 @@ pub fn ZArray(comptime T: type) type {
             if ((self.holey == null or self.holey.?.sparse == null) and index <= self.items.items.len + MAX_DENSE_GAP) {
                 const start_hole = self.items.items.len;
                 const hole_count = index - start_hole;
+                const h = try self.ensureHoley();
+                try self.ensureHoleMaskCapacity(index + 1);
                 try self.items.ensureTotalCapacity(self.allocator, index + 1);
                 var i: usize = 0;
                 while (i < hole_count) : (i += 1) {
                     self.items.appendAssumeCapacity(defaultElement());
                 }
                 self.items.appendAssumeCapacity(value);
-                const h = try self.ensureHoley();
-                try self.ensureHoleMaskCapacity(self.items.items.len);
                 var pos = start_hole;
                 while (pos < index) : (pos += 1) {
                     h.hole_mask.items[pos >> 6] |= (@as(u64, 1) << @intCast(pos & 63));
@@ -452,20 +621,29 @@ pub fn ZArray(comptime T: type) type {
             }
         }
 
-        /// Delete element at index (marks as HOLE in items or removes from sparse, sets is_holey = true)
-        pub fn delete(self: *Self, index: usize) void {
+        /// Delete element at index (marks as HOLE in items or removes from sparse, sets is_holey = true).
+        /// Reserves HoleyState and hole_mask before mutating any slot so OOM never leaves a cleared slot
+        /// without its hole bit set.
+        pub fn deleteChecked(self: *Self, index: usize) ZArrayError!void {
             if (index >= self.length()) return;
-            const h = self.ensureHoley() catch return;
+            const h = try self.ensureHoley();
+            if (index < self.items.items.len) {
+                try self.ensureHoleMaskCapacity(self.items.items.len);
+                self.items.items[index] = defaultElement();
+                h.hole_mask.items[index >> 6] |= (@as(u64, 1) << @intCast(index & 63));
+            }
             if (h.sparse) |*sp| {
                 if (index <= std.math.maxInt(u32)) {
                     _ = sp.remove(@intCast(index));
                 }
             }
-            if (index < self.items.items.len) {
-                self.items.items[index] = defaultElement();
-                self.markHoleBit(index) catch {};
-            }
             h.is_holey = true;
+        }
+
+        /// Delete element at index (non-failing wrapper for callers that cannot propagate Allocator.Error;
+        /// atomic on OOM so slots are never corrupted).
+        pub fn delete(self: *Self, index: usize) void {
+            self.deleteChecked(index) catch {};
         }
 
         /// Get the underlying slice

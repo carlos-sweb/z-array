@@ -10,8 +10,20 @@ pub fn IterationMethods(comptime T: type) type {
 
         /// ECMAScript forEach() - Execute a function for each element
         pub fn forEach(self: *const Self, context: anytype, comptime callback: fn (@TypeOf(context), T, usize) void) void {
-            for (self.items.items, 0..) |item, i| {
-                callback(context, item, i);
+            if (self.holey == null) {
+                for (self.items.items, 0..) |item, i| {
+                    callback(context, item, i);
+                }
+                return;
+            }
+
+            const h = self.holey.?;
+            const scan_len = if (h.sparse == null) self.items.items.len else self.length();
+            var i: usize = 0;
+            while (i < scan_len) : (i += 1) {
+                if (self.getOpt(i)) |item| {
+                    callback(context, item, i);
+                }
             }
         }
 
@@ -20,13 +32,29 @@ pub fn IterationMethods(comptime T: type) type {
             var result = @import("../zarray.zig").ZArray(U).init(self.allocator);
             errdefer result.deinit();
 
-            try result.items.ensureTotalCapacity(self.allocator, self.items.items.len);
+            if (self.holey == null) {
+                try result.items.ensureTotalCapacity(self.allocator, self.items.items.len);
 
-            for (self.items.items, 0..) |item, i| {
-                const mapped = callback(context, item, i);
-                try result.items.append(self.allocator, mapped);
+                for (self.items.items, 0..) |item, i| {
+                    const mapped = callback(context, item, i);
+                    try result.items.append(self.allocator, mapped);
+                }
+
+                return result;
             }
 
+            const h = self.holey.?;
+            const len = self.length();
+            const scan_len = if (h.sparse == null) self.items.items.len else len;
+            var i: usize = 0;
+            while (i < scan_len) : (i += 1) {
+                if (self.getOpt(i)) |item| {
+                    try result.set(i, callback(context, item, i));
+                }
+            }
+            if (result.length() < len) {
+                try result.setLength(@intCast(len));
+            }
             return result;
         }
 
@@ -35,9 +63,24 @@ pub fn IterationMethods(comptime T: type) type {
             var result = Self.init(self.allocator);
             errdefer result.deinit();
 
-            for (self.items.items, 0..) |item, i| {
-                if (predicate(context, item, i)) {
-                    try result.items.append(self.allocator, item);
+            if (self.holey == null) {
+                for (self.items.items, 0..) |item, i| {
+                    if (predicate(context, item, i)) {
+                        try result.items.append(self.allocator, item);
+                    }
+                }
+
+                return result;
+            }
+
+            const h = self.holey.?;
+            const scan_len = if (h.sparse == null) self.items.items.len else self.length();
+            var i: usize = 0;
+            while (i < scan_len) : (i += 1) {
+                if (self.getOpt(i)) |item| {
+                    if (predicate(context, item, i)) {
+                        try result.items.append(self.allocator, item);
+                    }
                 }
             }
 
@@ -54,14 +97,26 @@ pub fn IterationMethods(comptime T: type) type {
         ) U {
             var accumulator = initial;
 
-            reducer: {
-                if (self.items.items.len == 0) break :reducer;
+            if (self.holey == null) {
+                reducer: {
+                    if (self.items.items.len == 0) break :reducer;
 
-                for (self.items.items, 0..) |item, i| {
+                    for (self.items.items, 0..) |item, i| {
+                        accumulator = callback(context, accumulator, item, i);
+                    }
+                }
+
+                return accumulator;
+            }
+
+            const h = self.holey.?;
+            const scan_len = if (h.sparse == null) self.items.items.len else self.length();
+            var i: usize = 0;
+            while (i < scan_len) : (i += 1) {
+                if (self.getOpt(i)) |item| {
                     accumulator = callback(context, accumulator, item, i);
                 }
             }
-
             return accumulator;
         }
 
@@ -75,16 +130,28 @@ pub fn IterationMethods(comptime T: type) type {
         ) U {
             var accumulator = initial;
 
-            reducer: {
-                if (self.items.items.len == 0) break :reducer;
+            if (self.holey == null) {
+                reducer: {
+                    if (self.items.items.len == 0) break :reducer;
 
-                var i = self.items.items.len;
-                while (i > 0) {
-                    i -= 1;
-                    accumulator = callback(context, accumulator, self.items.items[i], i);
+                    var i = self.items.items.len;
+                    while (i > 0) {
+                        i -= 1;
+                        accumulator = callback(context, accumulator, self.items.items[i], i);
+                    }
                 }
+
+                return accumulator;
             }
 
+            const h = self.holey.?;
+            var i = if (h.sparse == null) self.items.items.len else self.length();
+            while (i > 0) {
+                i -= 1;
+                if (self.getOpt(i)) |item| {
+                    accumulator = callback(context, accumulator, item, i);
+                }
+            }
             return accumulator;
         }
 

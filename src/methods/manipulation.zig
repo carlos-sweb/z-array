@@ -15,30 +15,74 @@ pub fn ManipulationMethods(comptime T: type) type {
             var result = Self.init(self.allocator);
             errdefer result.deinit();
 
-            slicer: {
-                if (self.items.items.len == 0) break :slicer;
+            if (self.holey == null) {
+                slicer: {
+                    if (self.items.items.len == 0) break :slicer;
 
-                const len: isize = @intCast(self.items.items.len);
+                    const len: isize = @intCast(self.items.items.len);
 
-                // Normalize start
-                const norm_start = normalize_start: {
-                    const s = start_opt orelse 0;
-                    const s_norm = if (s < 0) @max(len + s, 0) else @min(s, len);
-                    break :normalize_start @as(usize, @intCast(s_norm));
-                };
+                    // Normalize start
+                    const norm_start = normalize_start: {
+                        const s = start_opt orelse 0;
+                        const s_norm = if (s < 0) @max(len + s, 0) else @min(s, len);
+                        break :normalize_start @as(usize, @intCast(s_norm));
+                    };
 
-                // Normalize end
-                const norm_end = normalize_end: {
-                    const e = end_opt orelse len;
-                    const e_norm = if (e < 0) @max(len + e, 0) else @min(e, len);
-                    break :normalize_end @as(usize, @intCast(e_norm));
-                };
+                    // Normalize end
+                    const norm_end = normalize_end: {
+                        const e = end_opt orelse len;
+                        const e_norm = if (e < 0) @max(len + e, 0) else @min(e, len);
+                        break :normalize_end @as(usize, @intCast(e_norm));
+                    };
 
-                if (norm_start >= norm_end) break :slicer;
+                    if (norm_start >= norm_end) break :slicer;
 
-                try result.items.appendSlice(self.allocator, self.items.items[norm_start..norm_end]);
+                    try result.items.appendSlice(self.allocator, self.items.items[norm_start..norm_end]);
+                }
+
+                return result;
             }
 
+            const len_usize = self.length();
+            if (len_usize == 0) return result;
+            const len: isize = @intCast(len_usize);
+
+            const norm_start = normalize_start: {
+                const s = start_opt orelse 0;
+                const s_norm = if (s < 0) @max(len + s, 0) else @min(s, len);
+                break :normalize_start @as(usize, @intCast(s_norm));
+            };
+
+            const norm_end = normalize_end: {
+                const e = end_opt orelse len;
+                const e_norm = if (e < 0) @max(len + e, 0) else @min(e, len);
+                break :normalize_end @as(usize, @intCast(e_norm));
+            };
+
+            if (norm_start >= norm_end) return result;
+
+            const slice_len = norm_end - norm_start;
+            const dense_end = @min(norm_end, self.items.items.len);
+            if (norm_start < dense_end) {
+                var i = norm_start;
+                while (i < dense_end) : (i += 1) {
+                    if (!self.isHoleBitSet(i)) {
+                        try result.set(i - norm_start, self.items.items[i]);
+                    }
+                }
+            }
+            if (self.holey.?.sparse) |*sp| {
+                var it = sp.iterator();
+                while (it.next()) |entry| {
+                    const k: usize = entry.key_ptr.*;
+                    if (k >= norm_start and k < norm_end) {
+                        try result.set(k - norm_start, entry.value_ptr.*);
+                    }
+                }
+            }
+            if (result.length() < slice_len) {
+                try result.setLength(@intCast(slice_len));
+            }
             return result;
         }
 
@@ -52,45 +96,112 @@ pub fn ManipulationMethods(comptime T: type) type {
             var deleted = Self.init(self.allocator);
             errdefer deleted.deinit();
 
-            splicer: {
-                if (self.items.items.len == 0 and start == 0) {
-                    try self.items.appendSlice(self.allocator, items_to_insert);
-                    if (self.holey) |h| h.logical_length = @intCast(self.items.items.len);
-                    break :splicer;
-                }
+            if (self.holey == null) {
+                splicer: {
+                    if (self.items.items.len == 0 and start == 0) {
+                        try self.items.appendSlice(self.allocator, items_to_insert);
+                        break :splicer;
+                    }
 
-                const len: isize = @intCast(self.items.items.len);
+                    const len: isize = @intCast(self.items.items.len);
 
-                // Normalize start index
-                const actual_start = normalize: {
-                    const s = if (start < 0) @max(len + start, 0) else @min(start, len);
-                    break :normalize @as(usize, @intCast(s));
-                };
+                    // Normalize start index
+                    const actual_start = normalize: {
+                        const s = if (start < 0) @max(len + start, 0) else @min(start, len);
+                        break :normalize @as(usize, @intCast(s));
+                    };
 
-                // Calculate delete count
-                const actual_delete = calculate: {
-                    const remaining = self.items.items.len - actual_start;
-                    const count = delete_count_opt orelse remaining;
-                    break :calculate @min(count, remaining);
-                };
+                    // Calculate delete count
+                    const actual_delete = calculate: {
+                        const remaining = self.items.items.len - actual_start;
+                        const count = delete_count_opt orelse remaining;
+                        break :calculate @min(count, remaining);
+                    };
 
-                // Save deleted elements
-                if (actual_delete > 0) {
-                    try deleted.items.appendSlice(
+                    // Save deleted elements
+                    if (actual_delete > 0) {
+                        try deleted.items.appendSlice(
+                            self.allocator,
+                            self.items.items[actual_start..][0..actual_delete],
+                        );
+                    }
+
+                    // Perform splice operation
+                    try self.items.replaceRange(
                         self.allocator,
-                        self.items.items[actual_start..][0..actual_delete],
+                        actual_start,
+                        actual_delete,
+                        items_to_insert,
                     );
-                    if (deleted.holey) |h| h.logical_length = @intCast(deleted.items.items.len);
                 }
 
-                // Perform splice operation
-                try self.items.replaceRange(
-                    self.allocator,
-                    actual_start,
-                    actual_delete,
-                    items_to_insert,
-                );
-                if (self.holey) |h| h.logical_length = @intCast(self.items.items.len);
+                return deleted;
+            }
+
+            const h = self.holey.?;
+            const len_usize = self.length();
+            const len: isize = @intCast(len_usize);
+
+            const actual_start = normalize: {
+                const s = if (start < 0) @max(len + start, 0) else @min(start, len);
+                break :normalize @as(usize, @intCast(s));
+            };
+
+            const remaining = len_usize - actual_start;
+            const actual_delete = @min(delete_count_opt orelse remaining, remaining);
+            const new_len = len_usize - actual_delete + items_to_insert.len;
+
+            if (new_len != len_usize and !self.isLengthWritable()) {
+                return ZArrayError.LengthNotWritable;
+            }
+            if (new_len > std.math.maxInt(u32)) {
+                return ZArrayError.IndexOutOfBounds;
+            }
+
+            // Collect deleted range preserving holes and sparse entries
+            if (actual_delete > 0) {
+                const del_end = actual_start + actual_delete;
+                const dense_del_end = @min(del_end, self.items.items.len);
+                if (actual_start < dense_del_end) {
+                    var i = actual_start;
+                    while (i < dense_del_end) : (i += 1) {
+                        if (!self.isHoleBitSet(i)) {
+                            try deleted.set(i - actual_start, self.items.items[i]);
+                        }
+                    }
+                }
+                if (h.sparse) |*sp| {
+                    var it = sp.iterator();
+                    while (it.next()) |entry| {
+                        const k: usize = entry.key_ptr.*;
+                        if (k >= actual_start and k < del_end) {
+                            try deleted.set(k - actual_start, entry.value_ptr.*);
+                        }
+                    }
+                }
+                if (deleted.length() < actual_delete) {
+                    try deleted.setLength(@intCast(actual_delete));
+                }
+            }
+
+            const old_dense_len = self.items.items.len;
+            if (actual_start <= old_dense_len) {
+                const dense_del = @min(actual_delete, old_dense_len - actual_start);
+                const new_dense_len = old_dense_len - dense_del + items_to_insert.len;
+                if (h.hole_mask.items.len > 0 and items_to_insert.len > dense_del) {
+                    try self.ensureHoleMaskCapacity(new_dense_len);
+                }
+                try self.items.ensureTotalCapacity(self.allocator, new_dense_len);
+                try self.reindexSparseForSplice(actual_start, actual_delete, items_to_insert.len);
+                try self.items.replaceRange(self.allocator, actual_start, dense_del, items_to_insert);
+                try self.shiftHoleMaskRange(old_dense_len, actual_start, dense_del, items_to_insert.len);
+                h.logical_length = @intCast(new_len);
+            } else {
+                try self.reindexSparseForSplice(actual_start, actual_delete, items_to_insert.len);
+                h.logical_length = @intCast(new_len);
+                for (items_to_insert, 0..) |item, j| {
+                    try self.set(actual_start + j, item);
+                }
             }
 
             return deleted;
@@ -116,7 +227,20 @@ pub fn ManipulationMethods(comptime T: type) type {
         /// out-of-range indices), with() throws on an invalid index per spec
         /// (RangeError in JS), mapped here to ZArrayError.IndexOutOfBounds.
         pub fn with(self: *const Self, index: isize, value: T) ZArrayError!Self {
-            const len: isize = @intCast(self.items.items.len);
+            if (self.holey == null) {
+                const len: isize = @intCast(self.items.items.len);
+                const norm_index = if (index < 0) index + len else index;
+                if (norm_index < 0 or norm_index >= len) {
+                    return ZArrayError.IndexOutOfBounds;
+                }
+
+                var result = try self.clone();
+                errdefer result.deinit();
+                result.items.items[@intCast(norm_index)] = value;
+                return result;
+            }
+
+            const len: isize = @intCast(self.length());
             const norm_index = if (index < 0) index + len else index;
             if (norm_index < 0 or norm_index >= len) {
                 return ZArrayError.IndexOutOfBounds;
@@ -124,7 +248,7 @@ pub fn ManipulationMethods(comptime T: type) type {
 
             var result = try self.clone();
             errdefer result.deinit();
-            result.items.items[@intCast(norm_index)] = value;
+            try result.set(@intCast(norm_index), value);
             return result;
         }
 
@@ -133,12 +257,69 @@ pub fn ManipulationMethods(comptime T: type) type {
             var result = Self.init(self.allocator);
             errdefer result.deinit();
 
-            // Add current array
-            try result.items.appendSlice(self.allocator, self.items.items);
+            var all_dense = (self.holey == null);
+            if (all_dense) {
+                for (others) |other| {
+                    if (other.holey != null) {
+                        all_dense = false;
+                        break;
+                    }
+                }
+            }
 
-            // Add other arrays
-            for (others) |other| {
-                try result.items.appendSlice(self.allocator, other.items.items);
+            if (all_dense) {
+                // Add current array
+                try result.items.appendSlice(self.allocator, self.items.items);
+
+                // Add other arrays
+                for (others) |other| {
+                    try result.items.appendSlice(self.allocator, other.items.items);
+                }
+
+                return result;
+            }
+
+            var offset: usize = 0;
+            if (self.holey == null) {
+                try result.items.appendSlice(self.allocator, self.items.items);
+            } else {
+                for (self.items.items, 0..) |item, i| {
+                    if (!self.isHoleBitSet(i)) {
+                        try result.set(offset + i, item);
+                    }
+                }
+                if (self.holey.?.sparse) |*sp| {
+                    var it = sp.iterator();
+                    while (it.next()) |entry| {
+                        try result.set(offset + entry.key_ptr.*, entry.value_ptr.*);
+                    }
+                }
+            }
+            offset += self.length();
+
+            for (others) |*other| {
+                if (other.holey == null) {
+                    for (other.items.items, 0..) |item, i| {
+                        try result.set(offset + i, item);
+                    }
+                } else {
+                    for (other.items.items, 0..) |item, i| {
+                        if (!other.isHoleBitSet(i)) {
+                            try result.set(offset + i, item);
+                        }
+                    }
+                    if (other.holey.?.sparse) |*sp| {
+                        var it = sp.iterator();
+                        while (it.next()) |entry| {
+                            try result.set(offset + entry.key_ptr.*, entry.value_ptr.*);
+                        }
+                    }
+                }
+                offset += other.length();
+            }
+
+            if (result.length() < offset) {
+                try result.setLength(@intCast(offset));
             }
 
             return result;
@@ -146,10 +327,69 @@ pub fn ManipulationMethods(comptime T: type) type {
 
         /// ECMAScript reverse() - Reverse array in place
         pub fn reverse(self: *Self) void {
-            reverser: {
-                if (self.items.items.len <= 1) break :reverser;
-
+            if (self.holey == null) {
+                if (self.items.items.len <= 1) return;
                 std.mem.reverse(T, self.items.items);
+                return;
+            }
+
+            const len = self.length();
+            if (len <= 1) return;
+            const h = self.holey.?;
+
+            if (self.items.items.len == len and h.sparse == null) {
+                if (h.hole_mask.items.len > 0) {
+                    self.ensureHoleMaskCapacity(len) catch return;
+                }
+                var lo: usize = 0;
+                var hi: usize = len - 1;
+                while (lo < hi) : ({
+                    lo += 1;
+                    hi -= 1;
+                }) {
+                    const lo_hole = self.isHoleBitSet(lo);
+                    const hi_hole = self.isHoleBitSet(hi);
+                    std.mem.swap(T, &self.items.items[lo], &self.items.items[hi]);
+                    if (lo_hole != hi_hole) {
+                        if (hi_hole) {
+                            h.hole_mask.items[lo >> 6] |= (@as(u64, 1) << @intCast(lo & 63));
+                            self.clearHoleBit(hi);
+                        } else {
+                            self.clearHoleBit(lo);
+                            h.hole_mask.items[hi >> 6] |= (@as(u64, 1) << @intCast(hi & 63));
+                        }
+                    }
+                }
+                return;
+            }
+
+            const PresentEntry = struct { idx: usize, val: T };
+            var present: std.ArrayListUnmanaged(PresentEntry) = .empty;
+            defer present.deinit(self.allocator);
+
+            for (self.items.items, 0..) |item, i| {
+                if (!self.isHoleBitSet(i)) {
+                    present.append(self.allocator, .{ .idx = i, .val = item }) catch return;
+                }
+            }
+            if (h.sparse) |*sp| {
+                var it = sp.iterator();
+                while (it.next()) |kv| {
+                    present.append(self.allocator, .{ .idx = kv.key_ptr.*, .val = kv.value_ptr.* }) catch return;
+                }
+            }
+
+            self.items.clearRetainingCapacity();
+            h.hole_mask.clearRetainingCapacity();
+            if (h.sparse) |*sp| {
+                sp.clearRetainingCapacity();
+            }
+            h.logical_length = @intCast(len);
+            h.is_holey = present.items.len < len;
+
+            for (present.items) |entry| {
+                const new_idx = len - 1 - entry.idx;
+                self.set(new_idx, entry.val) catch return;
             }
         }
 
@@ -199,16 +439,36 @@ pub fn ManipulationMethods(comptime T: type) type {
 
         /// ECMAScript join() - Join elements into string
         pub fn join(self: *const Self, separator: []const u8, allocator: Allocator) ![]u8 {
-            if (self.items.items.len == 0) return try allocator.dupe(u8, "");
+            if (self.holey == null) {
+                if (self.items.items.len == 0) return try allocator.dupe(u8, "");
+
+                var list: std.ArrayList(u8) = .empty;
+                errdefer list.deinit(allocator);
+
+                for (self.items.items, 0..) |item, i| {
+                    if (i > 0) {
+                        try list.appendSlice(allocator, separator);
+                    }
+                    try stringify.appendStringified(T, .plain, allocator, &list, item);
+                }
+
+                return list.toOwnedSlice(allocator);
+            }
+
+            const len = self.length();
+            if (len == 0) return try allocator.dupe(u8, "");
 
             var list: std.ArrayList(u8) = .empty;
             errdefer list.deinit(allocator);
 
-            for (self.items.items, 0..) |item, i| {
+            var i: usize = 0;
+            while (i < len) : (i += 1) {
                 if (i > 0) {
                     try list.appendSlice(allocator, separator);
                 }
-                try stringify.appendStringified(T, .plain, allocator, &list, item);
+                if (self.getOpt(i)) |item| {
+                    try stringify.appendStringified(T, .plain, allocator, &list, item);
+                }
             }
 
             return list.toOwnedSlice(allocator);
@@ -229,18 +489,40 @@ pub fn ManipulationMethods(comptime T: type) type {
             context: anytype,
             comptime stringifyFn: fn (@TypeOf(context), T, Allocator) anyerror![]u8,
         ) ![]u8 {
-            if (self.items.items.len == 0) return try allocator.dupe(u8, "");
+            if (self.holey == null) {
+                if (self.items.items.len == 0) return try allocator.dupe(u8, "");
+
+                var list: std.ArrayList(u8) = .empty;
+                errdefer list.deinit(allocator);
+
+                for (self.items.items, 0..) |item, i| {
+                    if (i > 0) {
+                        try list.appendSlice(allocator, separator);
+                    }
+                    const s = try stringifyFn(context, item, allocator);
+                    defer allocator.free(s);
+                    try list.appendSlice(allocator, s);
+                }
+
+                return list.toOwnedSlice(allocator);
+            }
+
+            const len = self.length();
+            if (len == 0) return try allocator.dupe(u8, "");
 
             var list: std.ArrayList(u8) = .empty;
             errdefer list.deinit(allocator);
 
-            for (self.items.items, 0..) |item, i| {
+            var i: usize = 0;
+            while (i < len) : (i += 1) {
                 if (i > 0) {
                     try list.appendSlice(allocator, separator);
                 }
-                const s = try stringifyFn(context, item, allocator);
-                defer allocator.free(s);
-                try list.appendSlice(allocator, s);
+                if (self.getOpt(i)) |item| {
+                    const s = try stringifyFn(context, item, allocator);
+                    defer allocator.free(s);
+                    try list.appendSlice(allocator, s);
+                }
             }
 
             return list.toOwnedSlice(allocator);
@@ -255,16 +537,36 @@ pub fn ManipulationMethods(comptime T: type) type {
         /// element when available. No locale database exists in Zig std, so without a
         /// custom toLocaleString on T this is functionally identical to toString().
         pub fn toLocaleString(self: *const Self, allocator: Allocator) ![]u8 {
-            if (self.items.items.len == 0) return try allocator.dupe(u8, "");
+            if (self.holey == null) {
+                if (self.items.items.len == 0) return try allocator.dupe(u8, "");
+
+                var list: std.ArrayList(u8) = .empty;
+                errdefer list.deinit(allocator);
+
+                for (self.items.items, 0..) |item, i| {
+                    if (i > 0) {
+                        try list.appendSlice(allocator, ",");
+                    }
+                    try stringify.appendStringified(T, .locale, allocator, &list, item);
+                }
+
+                return list.toOwnedSlice(allocator);
+            }
+
+            const len = self.length();
+            if (len == 0) return try allocator.dupe(u8, "");
 
             var list: std.ArrayList(u8) = .empty;
             errdefer list.deinit(allocator);
 
-            for (self.items.items, 0..) |item, i| {
+            var i: usize = 0;
+            while (i < len) : (i += 1) {
                 if (i > 0) {
                     try list.appendSlice(allocator, ",");
                 }
-                try stringify.appendStringified(T, .locale, allocator, &list, item);
+                if (self.getOpt(i)) |item| {
+                    try stringify.appendStringified(T, .locale, allocator, &list, item);
+                }
             }
 
             return list.toOwnedSlice(allocator);
@@ -328,37 +630,111 @@ pub fn ManipulationMethods(comptime T: type) type {
 
         /// Remove element at index
         pub fn remove(self: *Self, index: usize) ZArrayError!T {
-            if (index >= self.items.items.len) {
-                return ZArrayError.IndexOutOfBounds;
+            if (self.holey == null) {
+                if (index >= self.items.items.len) {
+                    return ZArrayError.IndexOutOfBounds;
+                }
+                return self.items.orderedRemove(index);
             }
-            const v = self.items.orderedRemove(index);
-            if (self.holey) |h| h.logical_length = @intCast(self.items.items.len);
-            return v;
+            const len = self.length();
+            if (index >= len) return ZArrayError.IndexOutOfBounds;
+            if (!self.isLengthWritable()) return ZArrayError.LengthNotWritable;
+
+            const h = self.holey.?;
+            const val = self.get(index);
+            const old_dense_len = self.items.items.len;
+            try self.reindexSparseForSplice(index, 1, 0);
+            if (index < old_dense_len) {
+                _ = self.items.orderedRemove(index);
+                self.shiftHoleMaskLeft(old_dense_len, index, 1);
+            }
+            h.logical_length = @intCast(len - 1);
+            return val;
         }
 
         /// Remove element at index (swap with last for O(1))
         pub fn swapRemove(self: *Self, index: usize) ZArrayError!T {
-            if (index >= self.items.items.len) {
-                return ZArrayError.IndexOutOfBounds;
+            if (self.holey == null) {
+                if (index >= self.items.items.len) {
+                    return ZArrayError.IndexOutOfBounds;
+                }
+                return self.items.swapRemove(index);
             }
-            const v = self.items.swapRemove(index);
-            if (self.holey) |h| h.logical_length = @intCast(self.items.items.len);
-            return v;
+            const len = self.length();
+            if (index >= len) return ZArrayError.IndexOutOfBounds;
+            if (!self.isLengthWritable()) return ZArrayError.LengthNotWritable;
+
+            const removed_val = self.get(index);
+            const last_idx = len - 1;
+            if (index == last_idx) {
+                _ = self.pop();
+                return removed_val;
+            }
+            const last_opt = self.getOpt(last_idx);
+            _ = self.pop();
+            if (last_opt) |last_val| {
+                try self.set(index, last_val);
+            } else {
+                try self.deleteChecked(index);
+            }
+            return removed_val;
         }
 
         /// Insert element at index
         pub fn insert(self: *Self, index: usize, value: T) ZArrayError!void {
-            if (index > self.items.items.len) {
-                return ZArrayError.IndexOutOfBounds;
+            if (self.holey == null) {
+                if (index > self.items.items.len) {
+                    return ZArrayError.IndexOutOfBounds;
+                }
+                try self.items.insert(self.allocator, index, value);
+                return;
             }
-            try self.items.insert(self.allocator, index, value);
-            if (self.holey) |h| h.logical_length = @intCast(self.items.items.len);
+            const len = self.length();
+            if (index > len) return ZArrayError.IndexOutOfBounds;
+            if (!self.isLengthWritable()) return ZArrayError.LengthNotWritable;
+
+            const new_len = len + 1;
+            if (new_len > std.math.maxInt(u32)) return ZArrayError.IndexOutOfBounds;
+
+            const h = self.holey.?;
+            const old_dense_len = self.items.items.len;
+            if (index <= old_dense_len) {
+                if (h.hole_mask.items.len > 0) {
+                    try self.ensureHoleMaskCapacity(old_dense_len + 1);
+                }
+                try self.items.ensureTotalCapacity(self.allocator, old_dense_len + 1);
+                try self.reindexSparseForSplice(index, 0, 1);
+                try self.items.insert(self.allocator, index, value);
+                try self.shiftHoleMaskRange(old_dense_len, index, 0, 1);
+                h.logical_length = @intCast(new_len);
+            } else {
+                try self.reindexSparseForSplice(index, 0, 1);
+                h.logical_length = @intCast(new_len);
+                try self.set(index, value);
+            }
         }
 
         /// Extend array with slice
         pub fn extend(self: *Self, slc: []const T) !void {
-            try self.items.appendSlice(self.allocator, slc);
-            if (self.holey) |h| h.logical_length = @intCast(self.items.items.len);
+            if (self.holey == null) {
+                try self.items.appendSlice(self.allocator, slc);
+                return;
+            }
+            if (slc.len == 0) return;
+            if (!self.isLengthWritable()) return ZArrayError.LengthNotWritable;
+
+            const cur_len = self.length();
+            if (cur_len + slc.len > std.math.maxInt(u32)) return ZArrayError.IndexOutOfBounds;
+
+            const h = self.holey.?;
+            if (h.sparse == null and cur_len == self.items.items.len) {
+                try self.items.appendSlice(self.allocator, slc);
+                h.logical_length = @intCast(self.items.items.len);
+                return;
+            }
+            for (slc, 0..) |item, i| {
+                try self.set(cur_len + i, item);
+            }
         }
 
         /// Remove duplicates while preserving order using labeled switch

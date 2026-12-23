@@ -40,6 +40,7 @@ pub fn build(b: *std.Build) void {
         "tests/static_test.zig",
         "tests/equality_test.zig",
         "tests/jsvalue_test.zig",
+        "tests/holey_sparse_test.zig",
     };
 
     inline for (test_files) |test_file| {

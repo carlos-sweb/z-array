@@ -60,17 +60,18 @@ pub fn appendStringified(
     }
 
     if (comptime hasFormatMethod(T)) {
-        const s = try std.fmt.allocPrint(allocator, "{f}", .{item});
-        defer allocator.free(s);
-        try list.appendSlice(allocator, s);
+        try list.print(allocator, "{f}", .{item});
         return;
     }
 
     switch (@typeInfo(T)) {
         .int, .comptime_int => {
-            const s = try std.fmt.allocPrint(allocator, "{d}", .{item});
-            defer allocator.free(s);
-            try list.appendSlice(allocator, s);
+            var buf: [64]u8 = undefined;
+            if (std.fmt.bufPrint(&buf, "{d}", .{item})) |s| {
+                try list.appendSlice(allocator, s);
+            } else |_| {
+                try list.print(allocator, "{d}", .{item});
+            }
         },
         .float, .comptime_float => {
             // Number::toString (ECMA-262 6.1.6.1.20): spec-exact NaN/Infinity naming
@@ -84,9 +85,7 @@ pub fn appendStringified(
         },
         .bool => try list.appendSlice(allocator, if (item) "true" else "false"),
         else => {
-            const s = try std.fmt.allocPrint(allocator, "{any}", .{item});
-            defer allocator.free(s);
-            try list.appendSlice(allocator, s);
+            try list.print(allocator, "{any}", .{item});
         },
     }
 }

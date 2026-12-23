@@ -1,6 +1,6 @@
 .{
     .name = .zarray,
-    .version = "0.1.0",
+    .version = "0.2.3",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x7c5596ae9d7ed1f8,
     .description = "High-performance ECMAScript-compatible dynamic array implementation in Zig",
